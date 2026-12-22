@@ -3,6 +3,7 @@
 비교: 같은 날 같은 종목군을 똑같이 나눠 샀을 때의 평균 수익률."""
 import hmac
 import re
+import time
 
 import numpy as np
 import pandas as pd
@@ -110,23 +111,60 @@ def top_list(market, n):
     return list(zip(d["Code"], d["Name"]))
 
 
+CHUNK = 40  # 기존 앱이 문제없이 쓰는 크기. 한 번에 크게 요청하면 거절될 수 있다
+
+
+def _chunk(code, extra):
+    """모바일 API에서 40일치를 받는다. 실패하면 한 번 더 시도한다."""
+    for attempt in (1, 2):
+        try:
+            r = requests.get(flows.MOBILE.format(code=code), params=dict({"pageSize": CHUNK}, **extra),
+                             headers=dict(flows.HEADERS, Referer="https://m.stock.naver.com/"), timeout=12)
+            if r.status_code != 200:
+                raise flows.FlowError(f"HTTP {r.status_code}")
+            js = r.json()
+            if js == []:
+                return None
+            return flows.parse_trend_json(js)
+        except (requests.RequestException, ValueError, flows.FlowError) as e:
+            if attempt == 2:
+                raise flows.FlowError(f"모바일 API {extra or '첫 요청'}: {str(e)[:120]}")
+            time.sleep(1.0)
+
+
+def mobile_history(code, days):
+    """가장 오래된 날짜를 넘겨 가며 과거로 이어 받는다. 날짜 방식이 안 먹히면 쪽 번호로 받는다."""
+    first = _chunk(code, {})
+    if first is None:
+        raise flows.FlowError("모바일 API: 빈 응답")
+    best, why = first, ""
+    for mode in ("bizdate", "page"):
+        d, page = first, 2
+        while len(d) < days:
+            extra = {"bizdate": d["날짜"].min().strftime("%Y%m%d")} if mode == "bizdate" else {"page": page}
+            time.sleep(0.2)
+            try:
+                more = _chunk(code, extra)
+            except flows.FlowError as e:
+                why = str(e)
+                break
+            older = more[more["날짜"] < d["날짜"].min()] if more is not None else None
+            if older is None or older.empty:
+                break
+            d = pd.concat([older, d], ignore_index=True)
+            page += 1
+        if len(d) > len(best):
+            best = d
+        if len(best) > len(first):
+            break
+    if why:
+        raise flows.FlowError(why)
+    return best
+
+
 @st.cache_data(ttl=43200, show_spinner=False, max_entries=400)
 def history(code, days):
-    """모바일 API가 요청한 만큼 안 주면 웹 페이지를 여러 장 읽는다."""
-    pages = int(np.ceil(days / 20))
-    best = None
-    for fn in (flows._fetch_json, flows._fetch_html):
-        try:
-            d = fn(code, pages, requests.get, 0.3)
-        except flows.FlowError:
-            continue
-        if best is None or len(d) > len(best):
-            best = d
-        if len(best) >= days * 0.9:
-            break
-    if best is None:
-        raise flows.FlowError("수급을 가져오지 못했어요")
-    return best[["날짜", "종가", "외국인"]].tail(days)
+    return mobile_history(code, days)[["날짜", "종가", "외국인"]].tail(days).reset_index(drop=True)
 
 
 # ---------- 화면 ----------
@@ -166,28 +204,32 @@ def main():
         except Exception as e:
             st.error(f"종목 목록을 가져오지 못했어요: {str(e)[:120]}")
             st.stop()
-        data, fail, bar = {}, [], st.progress(0.0)
+        data, fail, why, bar = {}, [], "", st.progress(0.0)
         for i, (code, name) in enumerate(names.items(), 1):
             bar.progress(i / len(names), text=f"{name} ({i}/{len(names)})")
             try:
                 data[code] = history(code, days)
-            except Exception:
+            except Exception as e:
                 fail.append(name)
+                why = f"{name}: {type(e).__name__} {str(e)[:200]}"
                 if len(fail) >= 5 and not data:
                     break
         bar.empty()
-        st.session_state.flow_test = {"key": key, "names": names, "data": data, "fail": fail}
+        st.session_state.flow_test = {"key": key, "names": names, "data": data, "fail": fail, "why": why}
 
     box = st.session_state.get("flow_test")
     if not box or box["key"] != key:
         st.info("시장·종목 수·기간을 고르고 '데이터 가져오기'를 누르세요. 처음에는 50종목 1년으로 해보세요.")
         return
     if not box["data"]:
-        st.error("수급을 하나도 가져오지 못했어요. 네이버 접속이 막혔을 수 있어요.")
+        st.error("수급을 하나도 가져오지 못했어요. 아래 이유를 캡처해서 보여주세요.")
+        st.code(box["why"])
         return
     lens = [len(d) for d in box["data"].values()]
     st.caption(f"{len(lens)}종목, 종목당 중간값 {int(np.median(lens))}거래일을 읽었어요."
                + (f" 실패 {len(box['fail'])}종목." if box["fail"] else ""))
+    if box["fail"]:
+        st.caption("마지막 실패 이유: " + box["why"])
     if np.median(lens) < days * 0.8:
         st.warning("요청한 기간보다 짧게 받아졌어요. 결과를 그 기간만큼만 믿으세요.")
 
