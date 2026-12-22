@@ -1,332 +1,256 @@
-"""DART(전자공시) 재무·공시 수집. 가져오지 못한 항목은 None(확인 불가)으로 남긴다.
-오류와 '데이터 없음'을 구분해서, 통신 실패가 '문제없음'으로 둔갑하지 않게 한다."""
-import datetime as dt
+"""외국인 연속 순매수 과거 성적표.
+신호: 장 마감 뒤 확인 -> 다음 거래일 종가에 샀다고 가정 -> N거래일 뒤 종가에 매도.
+비교: 같은 날 같은 종목군을 똑같이 나눠 샀을 때의 평균 수익률."""
+import hmac
 import re
-from concurrent.futures import ThreadPoolExecutor
+import time
 
+import numpy as np
+import pandas as pd
 import requests
+import streamlit as st
 
-BASE = "https://opendart.fss.or.kr/api/"
-EVENT_KEYS = {  # 이름: DART 엔드포인트
-    "유상증자": "piicDecsn",
-    "전환사채": "cvbdIsDecsn",
-    "신주인수권부사채": "bdwtIsDecsn",
-    "교환사채": "exbdIsDecsn",
-}
-DISTRESS_KEYS = {"부도발생": "dfOcr", "회생절차": "ctrcvsBgrq", "관리절차개시": "bnkMngtPcbg"}
+import discover as dv
+import flows
+
+HORIZONS = (5, 20)
+SKIP = re.compile(r"KODEX|TIGER|KBSTAR|RISE|ACE |SOL |PLUS |HANARO|ETN|스팩|리츠")
 
 
-class DartError(Exception):
-    pass
+# ---------- 계산 (화면과 무관) ----------
+def positive_streak(s):
+    """날마다 '오늘까지 며칠 연속 순매수인지'. 순매도·0·빈 값이면 0."""
+    out, n = [], 0
+    for v in s:
+        n = n + 1 if v == v and v > 0 else 0
+        out.append(n)
+    return np.array(out)
 
 
-def redact(text):
-    """오류 문구에서 인증키(crtfc_key)와 접속 주소를 가린다. 화면이나 캡처에 키가 보이면 안 된다."""
-    t = re.sub(r"crtfc_key=[0-9A-Za-z]+", "crtfc_key=***", str(text))
-    return re.sub(r"https?://\S+", "(주소 생략)", t)
-
-
-def _num(x):
-    try:
-        s = str(x).replace(",", "").strip()
-        if s in ("", "-", "nan", "None"):
-            return None
-        return float(s)
-    except Exception:
-        return None
-
-
-def _norm(s):
-    return str(s).replace(" ", "").replace("\u3000", "")
-
-
-def _call(api_key, endpoint, params, timeout=25):
-    """성공이면 JSON dict, '조회된 데이터 없음(013)'이면 빈 list, 그 외는 DartError."""
-    try:
-        r = requests.get(BASE + endpoint + ".json", params=dict(params, crtfc_key=api_key), timeout=timeout)
-        r.raise_for_status()
-        jo = r.json()
-    except requests.Timeout:
-        raise DartError("DART 서버가 제때 응답하지 않았어요(시간 초과). 잠시 뒤에 다시 시도해 주세요.")
-    except requests.RequestException as e:
-        raise DartError(f"DART 접속에 실패했어요({type(e).__name__}).")
-    except ValueError:
-        raise DartError("DART 응답을 읽지 못했어요(형식이 달라요).")
-    status = str(jo.get("status", ""))
-    if status == "000":
-        return jo
-    if status == "013":
-        return {"status": "013", "list": []}
-    raise DartError(f"DART 응답 {status}: {jo.get('message', '')}")
-
-
-class DartClient:
-    """DART 접속. 종목코드 -> 회사 고유번호 목록(corpCode.xml)을 직접 받아서 쓴다(외부 라이브러리 없음).
-    DART 서버가 느릴 때를 대비해 목록을 구글 시트에도 한 번씩 보관하고, 접속이 안 되면 그 보관본을 쓴다."""
-
-    def __init__(self, api_key, cache_get=None, cache_put=None):
-        self.api_key = api_key
-        self.from_backup = False
-        self._map = self._load_map(cache_get, cache_put)
-
-    def _download(self):
-        import io
-        import xml.etree.ElementTree as ET
-        import zipfile
-
-        last = None
-        for _ in range(2):  # 연결은 10초, 내려받기는 60초까지 기다리고 한 번 더 시도한다
-            try:
-                r = requests.get(BASE + "corpCode.xml", params={"crtfc_key": self.api_key}, timeout=(10, 60))
-                r.raise_for_status()
-                break
-            except requests.RequestException as e:
-                last = e
+def build(data, need=5, max_rise=10.0, cost=0.3, horizons=HORIZONS):
+    """data: {코드: DataFrame(날짜, 종가, 외국인)} -> (신호별 결과, 제외한 종목)"""
+    px, skipped = {}, []
+    for code, d in data.items():
+        s = d.set_index("날짜")["종가"].astype(float).sort_index()
+        # 하루 가격제한폭(30%)을 넘는 변화는 액면분할 등으로 보고 종목째 뺀다
+        if (s <= 0).any() or (s.pct_change().abs() > 0.31).any():
+            skipped.append(code)
         else:
-            raise DartError("DART 서버에 연결하지 못했어요(시간 초과)." if isinstance(last, requests.Timeout) else f"DART 접속에 실패했어요({type(last).__name__}).")
+            px[code] = s
+    if not px:
+        return pd.DataFrame(), skipped
+    P = pd.DataFrame(px).sort_index()
+    fwd = {h: (P.shift(-1 - h) / P.shift(-1) - 1) * 100 for h in horizons}
+    bench = {h: fwd[h].mean(axis=1) for h in horizons}
+    rows = []
+    for code in P.columns:
+        d = data[code].set_index("날짜").sort_index()
+        f = d["외국인"].reindex(P.index)
+        k = positive_streak(f)
+        for i in np.flatnonzero(k == need):   # 연속 기간마다 한 번만 센다
+            if i < need:
+                continue
+            now, before = P[code].iloc[i], P[code].iloc[i - need]
+            if not (now == now and before == before):
+                continue
+            rise = (now / before - 1) * 100
+            if rise > max_rise:
+                continue
+            r = {"신호일": P.index[i], "종목코드": code, "매수 전 상승(%)": rise}
+            for h in horizons:
+                g = fwd[h][code].iloc[i]
+                r[f"{h}일 수익(%)"] = g - cost
+                r[f"{h}일 초과(%)"] = g - cost - bench[h].iloc[i]
+            rows.append(r)
+    return pd.DataFrame(rows), skipped
+
+
+def summary(sig, horizons=HORIZONS):
+    out = []
+    for h in horizons:
+        d = sig.dropna(subset=[f"{h}일 수익(%)"])
+        if d.empty:
+            continue
+        r, e = d[f"{h}일 수익(%)"], d[f"{h}일 초과(%)"]
+        m = e.groupby(d["신호일"].dt.to_period("M")).mean()
+        out.append({"보유": f"{h}거래일", "신호 수": len(d), "이익 난 비율(%)": (r > 0).mean() * 100,
+                    "평균 수익(%)": r.mean(), "중간값 수익(%)": r.median(),
+                    "평균을 이긴 비율(%)": (e > 0).mean() * 100, "평균 초과(%)": e.mean(),
+                    "이긴 달": f"{int((m > 0).sum())}/{len(m)}"})
+    return pd.DataFrame(out)
+
+
+def verdict(sig, h=20):
+    d = sig.dropna(subset=[f"{h}일 초과(%)"]) if len(sig) else sig
+    if len(d) < 100:
+        return "info", f"{h}일 결과가 {len(d)}건이라 아직 판단하기 일러요. 종목 수나 기간을 늘려 보세요."
+    e = d[f"{h}일 초과(%)"]
+    m = e.groupby(d["신호일"].dt.to_period("M")).mean()
+    if len(m) < 6:
+        return "info", "신호가 6개월 미만에 몰려 있어 판단하기 일러요."
+    if e.mean() > 0 and e.median() > 0 and (m > 0).mean() >= 0.6:
+        return "success", "비용을 빼고도 종목군 평균보다 나았고, 여러 달에 걸쳐 나타났어요. 돈을 넣지 않고 앞으로의 신호를 기록해 볼 만해요."
+    if e.mean() > 0:
+        return "warning", "평균은 앞섰지만 일부 종목이나 일부 달에 기댄 결과예요. 믿고 쓰기엔 부족해요."
+    return "error", "비용을 빼면 종목군 평균보다 못했어요. 이 조건만으로는 살 이유가 안 돼요."
+
+
+# ---------- 데이터 ----------
+@st.cache_data(ttl=86400, show_spinner=False)
+def top_list(market, n):
+    """종목 발굴과 같은 목록을 쓴다. 시가총액이 비면 네이버 순위로 채운다."""
+    d = dv.load_listing()
+    if d["Marcap"].notna().sum() < n:
+        d = dv.fill_from_naver(d)
+    if market != "전체":
+        d = d[d["Market"].astype(str).str.upper().str.startswith(market)]
+    ok = [dv.is_common_stock(c, x) and not SKIP.search(x) for c, x in zip(d["Code"], d["Name"])]
+    d = d[ok].dropna(subset=["Marcap"]).sort_values("Marcap", ascending=False).head(n)
+    if d.empty:
+        raise RuntimeError("시가총액이 있는 종목이 없어요")
+    return list(zip(d["Code"], d["Name"]))
+
+
+CHUNK = 40  # 기존 앱이 문제없이 쓰는 크기. 한 번에 크게 요청하면 거절될 수 있다
+
+
+def _chunk(code, extra):
+    """모바일 API에서 40일치를 받는다. 실패하면 한 번 더 시도한다."""
+    for attempt in (1, 2):
         try:
-            zf = zipfile.ZipFile(io.BytesIO(r.content))
-        except zipfile.BadZipFile:
-            # 인증키 오류 등은 zip이 아니라 XML 오류 문구로 온다
-            try:
-                tree = ET.XML(r.content)
-                raise DartError(f"DART 응답 {tree.findtext('status')}: {tree.findtext('message')}")
-            except ET.ParseError:
-                raise DartError("DART 회사 목록을 읽지 못했어요(응답 형식이 달라요).")
-        root = ET.XML(zf.read("CORPCODE.xml"))
-        m = {}
-        for it in root.findall("list"):
-            sc = (it.findtext("stock_code") or "").strip()
-            if sc:
-                m[sc.zfill(6)] = (it.findtext("corp_code") or "").strip()
-        if not m:
-            raise DartError("DART 회사 목록이 비어 있어요.")
-        return m
+            r = requests.get(flows.MOBILE.format(code=code), params=dict({"pageSize": CHUNK}, **extra),
+                             headers=dict(flows.HEADERS, Referer="https://m.stock.naver.com/"), timeout=12)
+            if r.status_code != 200:
+                raise flows.FlowError(f"HTTP {r.status_code}")
+            js = r.json()
+            if js == []:
+                return None
+            return flows.parse_trend_json(js)
+        except (requests.RequestException, ValueError, flows.FlowError) as e:
+            if attempt == 2:
+                raise flows.FlowError(f"모바일 API {extra or '첫 요청'}: {str(e)[:120]}")
+            time.sleep(1.0)
 
-    def _load_map(self, cache_get, cache_put):
-        backup = None
-        if cache_get:
+
+def mobile_history(code, days):
+    """가장 오래된 날짜를 넘겨 가며 과거로 이어 받는다. 날짜 방식이 안 먹히면 쪽 번호로 받는다."""
+    first = _chunk(code, {})
+    if first is None:
+        raise flows.FlowError("모바일 API: 빈 응답")
+    best, why = first, ""
+    for mode in ("bizdate", "page"):
+        d, page = first, 2
+        while len(d) < days:
+            extra = {"bizdate": d["날짜"].min().strftime("%Y%m%d")} if mode == "bizdate" else {"page": page}
+            time.sleep(0.2)
             try:
-                backup = cache_get()  # (목록 dict, 보관한 날짜) 또는 None
-            except Exception:
-                backup = None
+                more = _chunk(code, extra)
+            except flows.FlowError as e:
+                why = str(e)
+                break
+            older = more[more["날짜"] < d["날짜"].min()] if more is not None else None
+            if older is None or older.empty:
+                break
+            d = pd.concat([older, d], ignore_index=True)
+            page += 1
+        if len(d) > len(best):
+            best = d
+        if len(best) > len(first):
+            break
+    if why:
+        raise flows.FlowError(why)
+    return best
+
+
+@st.cache_data(ttl=43200, show_spinner=False, max_entries=400)
+def history(code, days):
+    return mobile_history(code, days)[["날짜", "종가", "외국인"]].tail(days).reset_index(drop=True)
+
+
+# ---------- 화면 ----------
+def gate():
+    pw = st.secrets.get("APP_PASSWORD", "")
+    if not pw:
+        st.error("Secrets에 APP_PASSWORD가 없어요.")
+        st.stop()
+    if st.session_state.get("flow_test_ok"):
+        return
+    x = st.text_input("비밀번호", type="password")
+    if x and hmac.compare_digest(x.encode(), str(pw).encode()):
+        st.session_state.flow_test_ok = True
+        st.rerun()
+    if x:
+        st.error("비밀번호가 달라요.")
+    st.stop()
+
+
+def main():
+    st.title("외국인 연속 매수 성적표")
+    gate()
+    st.caption("외국인이 며칠 연속 순매수한 종목을 다음 날 종가에 샀다면 어땠는지, 안 오른 종목까지 모두 세어 봐요.")
+    a, b, c = st.columns(3)
+    market = a.selectbox("시장", ["전체", "KOSPI", "KOSDAQ"])
+    n = b.selectbox("시총 상위", [30, 50, 100, 150], index=1, format_func=lambda x: f"{x}종목")
+    days = c.selectbox("기간", [250, 500, 750], format_func=lambda x: f"약 {x // 250}년")
+    a, b, c = st.columns(3)
+    need = a.number_input("연속 순매수(일)", 2, 15, 5)
+    rise = b.number_input("그동안 상승 한도(%)", 1.0, 50.0, 10.0, 1.0)
+    cost = c.number_input("왕복 비용(%)", 0.0, 2.0, 0.3, 0.05)
+
+    key = (market, n, days)
+    if st.button("데이터 가져오기", type="primary"):
         try:
-            m = self._download()
-        except DartError as e:
-            if backup and backup[0]:
-                self.from_backup = True
-                return backup[0]
-            raise DartError(redact(str(e)))
-        if cache_put:
+            names = dict(top_list(market, n))
+        except Exception as e:
+            st.error(f"종목 목록을 가져오지 못했어요: {str(e)[:120]}")
+            st.stop()
+        data, fail, why, bar = {}, [], "", st.progress(0.0)
+        for i, (code, name) in enumerate(names.items(), 1):
+            bar.progress(i / len(names), text=f"{name} ({i}/{len(names)})")
             try:
-                fresh = backup and backup[1] and (dt.date.today() - dt.date.fromisoformat(backup[1])).days < 30
-                if not fresh:
-                    cache_put(m)
-            except Exception:
-                pass
-        return m
-
-    def resolve(self, stock_code):
-        """종목코드 -> (회사 고유번호, 실제 조회에 쓴 종목코드).
-        우선주(코드 끝자리 5·7·9·K·L·M)는 DART에 따로 등록돼 있지 않아서 보통주 회사로 연결한다."""
-        code = str(stock_code).zfill(6)
-        c = self._map.get(code)
-        if c:
-            return c, code
-        if code[-1] in "579KLM":
-            base = code[:5] + "0"
-            c = self._map.get(base)
-            if c:
-                return c, base
-        raise DartError("DART에서 이 종목코드의 회사를 찾지 못했어요(상장사가 맞는지 확인하세요).")
-
-    def corp_code(self, stock_code):
-        return self.resolve(stock_code)[0]
-
-    def corp_map(self):
-        """{종목코드: 회사 고유번호} (상장사만)"""
-        return self._map
-
-
-# ---------- 항목별 수집 ----------
-def _pick(rows, sjs, ids, names):
-    cand = [r for r in rows if r.get("sj_div") in sjs]
-    for i in ids:
-        for r in cand:
-            if r.get("account_id") == i:
-                return r
-    for n in names:
-        for r in cand:
-            if _norm(r.get("account_nm", "")) == _norm(n):
-                return r
-    return None
-
-
-def _amounts(row):
-    """[전전기, 전기, 당기] 순서(오래된 것부터)."""
-    if row is None:
-        return None
-    return [_num(row.get("bfefrmtrm_amount")), _num(row.get("frmtrm_amount")), _num(row.get("thstrm_amount"))]
-
-
-def parse_financials(rows):
-    op = _pick(rows, ("IS", "CIS"), ["dart_OperatingIncomeLoss"], ["영업이익", "영업이익(손실)", "영업손익"])
-    ni = _pick(rows, ("IS", "CIS"), ["ifrs-full_ProfitLoss", "ifrs_ProfitLoss"], ["당기순이익", "당기순이익(손실)", "당기순손익", "연결당기순이익"])
-    eq = _pick(rows, ("BS",), ["ifrs-full_Equity", "ifrs_Equity"], ["자본총계"])
-    li = _pick(rows, ("BS",), ["ifrs-full_Liabilities", "ifrs_Liabilities"], ["부채총계"])
-    cap = _pick(rows, ("BS",), ["ifrs-full_IssuedCapital", "ifrs_IssuedCapital"], ["자본금"])
-    ocf = _pick(rows, ("CF",), ["ifrs-full_CashFlowsFromUsedInOperatingActivities", "ifrs_CashFlowsFromUsedInOperatingActivities"],
-                ["영업활동현금흐름", "영업활동으로인한현금흐름", "영업활동순현금흐름"])
-    intr = _pick(rows, ("IS", "CIS"), ["ifrs-full_InterestExpense"], ["이자비용"])
-    basis = "이자비용"
-    if intr is None:
-        intr = _pick(rows, ("IS", "CIS"), ["ifrs-full_FinanceCosts"], ["금융비용", "금융원가", "금융비용(수익)"])
-        basis = "금융비용(이자 외 항목 포함)"
-    latest = lambda r: (_amounts(r) or [None, None, None])[2]
-    return {
-        "op": _amounts(op), "ni": latest(ni), "equity": latest(eq), "liab": latest(li),
-        "capital": latest(cap), "ocf": latest(ocf),
-        "interest": abs(latest(intr)) if latest(intr) is not None else None,
-        "interest_basis": basis if intr is not None else None,
-    }
-
-
-def _fetch_fin(client, corp, ty):
-    last_err = None
-    for y in (ty - 1, ty - 2):
-        for fs in ("CFS", "OFS"):
-            jo = _call(client.api_key, "fnlttSinglAcntAll", {"corp_code": corp, "bsns_year": y, "reprt_code": "11011", "fs_div": fs})
-            rows = jo.get("list", [])
-            if rows:
-                d = parse_financials(rows)
-                d.update({"year": y, "fs": fs})
-                return d
-    return None
-
-
-def _report_latest(client, endpoint, corp, ty):
-    for y in (ty - 1, ty - 2):
-        rows = _call(client.api_key, endpoint, {"corp_code": corp, "bsns_year": y, "reprt_code": "11011"}).get("list", [])
-        if rows:
-            return y, rows
-    return None, []
-
-
-def _fetch_div(client, corp, ty):
-    y, rows = _report_latest(client, "alotMatter", corp, ty)
-    if not rows:
-        return None
-    cand = [r for r in rows if "주당" in str(r.get("se", "")) and "현금배당" in str(r.get("se", ""))]
-    pref = [r for r in cand if "보통" in str(r.get("stock_knd", ""))] or cand
-    if not pref:
-        return None
-    r = pref[0]
-    vals = [_num(r.get("lwfr")), _num(r.get("frmtrm")), _num(r.get("thstrm"))]
-    # '-'는 배당 없음(0)으로 본다. 행 자체가 없으면 위에서 None 처리했다.
-    return {"year": y, "per_share": [v if v is not None else 0.0 for v in vals]}
-
-
-def _fetch_major(client, corp, ty):
-    y, rows = _report_latest(client, "hyslrSttus", corp, ty)
-    if not rows:
-        return None
-    tot = [r for r in rows if _norm(r.get("nm", "")) == "계"]
-    tot_c = [r for r in tot if "보통" in str(r.get("stock_knd", ""))] or tot
-    if tot_c:
-        v = _num(tot_c[0].get("trmend_posesn_stock_qota_rt"))
-        if v is not None:
-            return {"year": y, "ratio": v}
-    s = [_num(r.get("trmend_posesn_stock_qota_rt")) for r in rows if "보통" in str(r.get("stock_knd", ""))]
-    s = [x for x in s if x is not None]
-    return {"year": y, "ratio": sum(s)} if s else None
-
-
-def _fetch_shares(client, corp, ty):
-    y, rows = _report_latest(client, "stockTotqySttus", corp, ty)
-    for r in rows:
-        if "보통" in str(r.get("se", "")):
-            v = _num(r.get("istc_totqy"))
-            if v:
-                return {"year": y, "common": v}
-    return None
-
-
-def _fetch_audit(client, corp, ty):
-    y, rows = _report_latest(client, "accnutAdtorNmNdAdtOpinion", corp, ty)
-    if not rows:
-        return None
-    op = str(rows[0].get("adt_opinion", "")).strip()
-    return {"year": y, "opinion": op, "auditor": str(rows[0].get("adtor", ""))}
-
-
-def _count_events(client, corp, keys, start, end):
-    """공시 건수와, 건별 날짜·방식(있으면)을 함께 돌려준다."""
-    out, detail = {}, {}
-    for name, ep in keys.items():
-        rows = _call(client.api_key, ep, {"corp_code": corp, "bgn_de": start, "end_de": end}).get("list", [])
-        out[name] = len(rows)
-        if rows:
-            detail[name] = [
-                {"date": str(r.get("rcept_no", ""))[:8],
-                 "method": str(r.get("ic_mthn") or r.get("bd_knd") or "").strip()}
-                for r in rows[:5]
-            ]
-    return out, detail
-
-
-def _fetch_company(client, corp):
-    jo = _call(client.api_key, "company", {"corp_code": corp})
-    return {"name": jo.get("corp_name", ""), "induty": str(jo.get("induty_code", ""))}
-
-
-def fetch_all(client, stock_code, today=None):
-    """한 종목의 DART 데이터를 모은다. 반환값은 JSON 저장이 가능한 dict."""
-    today = today or dt.date.today()
-    ty = today.year
-    code = str(stock_code).zfill(6)
-    if hasattr(client, "resolve"):
-        corp, used = client.resolve(code)
-    else:
-        corp, used = client.corp_code(code), code
-    start = (today.replace(year=today.year - 3)).strftime("%Y%m%d")
-    end = today.strftime("%Y%m%d")
-    issue_detail = {}
-
-    def _issues():
-        counts, detail = _count_events(client, corp, EVENT_KEYS, start, end)
-        issue_detail.update(detail)
-        return counts
-
-    tasks = {
-        "company": lambda: _fetch_company(client, corp),
-        "fin": lambda: _fetch_fin(client, corp, ty),
-        "div": lambda: _fetch_div(client, corp, ty),
-        "major": lambda: _fetch_major(client, corp, ty),
-        "shares": lambda: _fetch_shares(client, corp, ty),
-        "audit": lambda: _fetch_audit(client, corp, ty),
-        "issues": _issues,
-        "distress": lambda: _count_events(client, corp, DISTRESS_KEYS, start, end)[0],
-    }
-    result = {"code": code, "fetched": today.isoformat(), "errors": {}}
-    if used != code:
-        result["resolved_code"] = used  # 우선주는 보통주 회사의 재무로 점검한다
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = {k: ex.submit(f) for k, f in tasks.items()}
-        for k, f in futs.items():
-            try:
-                result[k] = f.result()
+                data[code] = history(code, days)
             except Exception as e:
-                result[k] = None
-                result["errors"][k] = str(e)[:200]
-    result["issue_detail"] = issue_detail
-    return result
+                fail.append(name)
+                why = f"{name}: {type(e).__name__} {str(e)[:200]}"
+                if len(fail) >= 5 and not data:
+                    break
+        bar.empty()
+        st.session_state.flow_test = {"key": key, "names": names, "data": data, "fail": fail, "why": why}
+
+    box = st.session_state.get("flow_test")
+    if not box or box["key"] != key:
+        st.info("시장·종목 수·기간을 고르고 '데이터 가져오기'를 누르세요. 처음에는 50종목 1년으로 해보세요.")
+        return
+    if not box["data"]:
+        st.error("수급을 하나도 가져오지 못했어요. 아래 이유를 캡처해서 보여주세요.")
+        st.code(box["why"])
+        return
+    lens = [len(d) for d in box["data"].values()]
+    st.caption(f"{len(lens)}종목, 종목당 중간값 {int(np.median(lens))}거래일을 읽었어요."
+               + (f" 실패 {len(box['fail'])}종목." if box["fail"] else ""))
+    if box["fail"]:
+        st.caption("마지막 실패 이유: " + box["why"])
+    if np.median(lens) < days * 0.8:
+        st.warning("요청한 기간보다 짧게 받아졌어요. 결과를 그 기간만큼만 믿으세요.")
+
+    sig, skipped = build(box["data"], int(need), rise, cost)
+    if skipped:
+        st.caption("액면분할 등으로 보여 뺀 종목: " + ", ".join(box["names"].get(x, x) for x in skipped))
+    if sig.empty:
+        st.info("조건에 맞는 신호가 없었어요.")
+        return
+    kind, text = verdict(sig)
+    getattr(st, kind)(text)
+    st.dataframe(summary(sig).round(2), hide_index=True)
+    st.caption("'평균'은 같은 날 같은 종목군을 똑같이 나눠 샀을 때예요. 수익은 비용을 뺀 값이에요.")
+    sig.insert(1, "종목", sig["종목코드"].map(box["names"]))
+    sig = sig.sort_values("신호일", ascending=False)
+    sig["신호일"] = sig["신호일"].dt.strftime("%Y-%m-%d")
+    with st.expander("신호 전체 보기 (안 오른 종목 포함)"):
+        st.dataframe(sig.round(2), hide_index=True)
+    st.caption("주의: 지금 시총이 큰 종목으로 과거를 보기 때문에 수익률 자체는 실제보다 좋게 나와요. "
+               "그래서 '평균 초과'를 보세요. 숫자를 바꿔 가며 가장 좋은 조건을 고르면 우연을 고르기 쉬워요.")
 
 
-def probe(api_key, timeout=6):
-    """DART API가 지금 실제로 응답하는지 짧게 확인한다. 반환: None(정상) 또는 오류 문구.
-    회사 목록은 시트 보관본으로 열릴 수 있어서, 연결 객체가 만들어졌다고 해서 DART가 되는 것은 아니다."""
-    try:
-        _call(api_key, "company", {"corp_code": "00126380"}, timeout=timeout)
-        return None
-    except Exception as e:
-        return redact(str(e))
+if __name__ == "__main__":
+    main()
